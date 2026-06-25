@@ -14,15 +14,11 @@ struct AppCandidate: Identifiable {
     let isMinimized: Bool
 
     var title: String {
-        if let windowTitle {
-            return windowTitle
-        }
-
-        return windowNumber == nil ? appName : "Window"
+        windowTitle ?? appName
     }
 
     var subtitle: String? {
-        windowNumber == nil && windowTitle == nil ? nil : appName
+        windowTitle == nil ? nil : appName
     }
 
     init(
@@ -48,7 +44,26 @@ struct AppCandidate: Identifiable {
 
     @MainActor
     func activate() {
-        app.activate(options: [.activateIgnoringOtherApps])
+        if let windowNumber {
+            var psn = ProcessSerialNumber()
+            if MTGetProcessForPID(app.processIdentifier, &psn) == noErr {
+                let focusResult = MTSetFrontProcessWithOptions(
+                    &psn,
+                    windowNumber,
+                    MTSetFrontProcessMode.userGenerated.rawValue
+                )
+
+                if focusResult == .success {
+                    MTMakeKeyWindow(&psn, windowNumber)
+                } else {
+                    app.activate(options: [.activateIgnoringOtherApps])
+                }
+            } else {
+                app.activate(options: [.activateIgnoringOtherApps])
+            }
+        } else {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
 
         if let axWindow, let axApp {
             if isMinimized {

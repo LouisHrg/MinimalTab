@@ -10,11 +10,11 @@ final class SwitcherWindow: NSWindow {
         )
 
         backgroundColor = .clear
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         hasShadow = false
         isMovableByWindowBackground = false
         isOpaque = false
-        level = .modalPanel
+        level = .statusBar
         titleVisibility = .hidden
     }
 

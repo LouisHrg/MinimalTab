@@ -4,8 +4,11 @@ import ApplicationServices
 @MainActor
 final class AppRepository {
     private var activationHistory: [pid_t] = []
+    private var titleCacheByWindowNumber: [CGWindowID: String] = [:]
+    private var titleCacheByFrameSignature: [String: String] = [:]
     private let ownBundleIdentifier = Bundle.main.bundleIdentifier
     private let minimumWindowSize: CGFloat = 80
+    private let finderBundleIdentifier = "com.apple.finder"
 
     init() {
         seedActivationHistory()
@@ -19,11 +22,14 @@ final class AppRepository {
     }
 
     func candidates() -> [AppCandidate] {
-        let windowInfos = cgWindowInfosByPID()
+        let userWindowNumbers = WindowServerWindowResolver().windowNumbers
+        let windowInfos = cgWindowInfosByPID(userWindowNumbers: userWindowNumbers)
 
         return runningApps().flatMap { app in
-            let windows = windowCandidates(for: app, cgWindowInfos: windowInfos[app.processIdentifier] ?? [])
-            return windows.isEmpty ? [AppCandidate(app: app)] : windows
+            windowCandidates(
+                for: app,
+                cgWindowInfos: windowInfos[app.processIdentifier] ?? []
+            )
         }
     }
 
@@ -88,9 +94,22 @@ final class AppRepository {
         }
     }
 
-    private func windowCandidates(for app: NSRunningApplication, cgWindowInfos: [CGWindowInfo]) -> [AppCandidate] {
+    private func windowCandidates(
+        for app: NSRunningApplication,
+        cgWindowInfos: [CGWindowInfo]
+    ) -> [AppCandidate] {
+        let cgWindowInfos = titledWindowInfos(cgWindowInfos, for: app)
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         let axWindows = axWindowInfos(for: axApp, app: app)
+
+        if app.bundleIdentifier == finderBundleIdentifier {
+            return finderWindowCandidates(
+                for: app,
+                axApp: axApp,
+                cgWindowInfos: cgWindowInfos,
+                axWindows: axWindows
+            )
+        }
 
         if !axWindows.isEmpty {
             let candidates = axWindowCandidates(
@@ -106,25 +125,12 @@ final class AppRepository {
         }
 
         if !cgWindowInfos.isEmpty {
-            var reusableAXWindows = axWindows
-
-            return cgWindowInfos.enumerated().map { index, windowInfo in
-                let axWindow = takeBestMatchingAXWindow(
-                    for: windowInfo,
-                    from: &reusableAXWindows
-                )
-                let title = axWindow?.title ?? windowInfo.title
-
-                return AppCandidate(
-                    app: app,
-                    axApp: axWindow == nil ? nil : axApp,
-                    axWindow: axWindow?.element,
-                    windowTitle: title,
-                    windowNumber: windowInfo.windowNumber,
-                    windowIndex: index,
-                    isMinimized: axWindow?.isMinimized ?? false
-                )
-            }
+            return cgWindowCandidates(
+                for: app,
+                axApp: axApp,
+                cgWindowInfos: cgWindowInfos,
+                axWindows: axWindows
+            )
         }
 
         return axWindows.enumerated().map { index, windowInfo in
@@ -132,18 +138,82 @@ final class AppRepository {
                 app: app,
                 axApp: axApp,
                 axWindow: windowInfo.element,
-                windowTitle: windowInfo.title,
+                windowTitle: resolvedTitle(
+                    windowInfo.title,
+                    app: app,
+                    windowNumber: nil,
+                    frame: windowInfo.frame
+                ),
                 windowIndex: index,
                 isMinimized: windowInfo.isMinimized
             )
         }
     }
 
+    private func cgWindowCandidates(
+        for app: NSRunningApplication,
+        axApp: AXUIElement,
+        cgWindowInfos: [CGWindowInfo],
+        axWindows: [AXWindowInfo]
+    ) -> [AppCandidate] {
+        var reusableAXWindows = axWindows
+
+        return cgWindowInfos.enumerated().map { index, windowInfo in
+            let axWindow = takeBestMatchingAXWindow(
+                for: windowInfo,
+                from: &reusableAXWindows
+            )
+            let title = resolvedTitle(
+                axWindow?.title ?? windowInfo.title,
+                app: app,
+                windowNumber: windowInfo.windowNumber,
+                frame: windowInfo.frame
+            )
+
+            return AppCandidate(
+                app: app,
+                axApp: axWindow == nil ? nil : axApp,
+                axWindow: axWindow?.element,
+                windowTitle: title,
+                windowNumber: windowInfo.windowNumber,
+                windowIndex: index,
+                isMinimized: axWindow?.isMinimized ?? false
+            )
+        }
+    }
+
+    private func finderWindowCandidates(
+        for app: NSRunningApplication,
+        axApp: AXUIElement,
+        cgWindowInfos: [CGWindowInfo],
+        axWindows: [AXWindowInfo]
+    ) -> [AppCandidate] {
+        let axCandidates = axWindowCandidates(
+            for: app,
+            axApp: axApp,
+            axWindows: axWindows,
+            cgWindowInfos: cgWindowInfos,
+            requiresCGMatch: false
+        )
+        let axWindowNumbers = Set(axCandidates.compactMap(\.windowNumber))
+        let missingCGWindowInfos = cgWindowInfos.filter { windowInfo in
+            !axWindowNumbers.contains(windowInfo.windowNumber)
+        }
+
+        return axCandidates + cgWindowCandidates(
+            for: app,
+            axApp: axApp,
+            cgWindowInfos: missingCGWindowInfos,
+            axWindows: []
+        )
+    }
+
     private func axWindowCandidates(
         for app: NSRunningApplication,
         axApp: AXUIElement,
         axWindows: [AXWindowInfo],
-        cgWindowInfos: [CGWindowInfo]
+        cgWindowInfos: [CGWindowInfo],
+        requiresCGMatch: Bool = true
     ) -> [AppCandidate] {
         var reusableCGWindows = cgWindowInfos
 
@@ -157,49 +227,239 @@ final class AppRepository {
                 from: &reusableCGWindows
             )
 
-            if !cgWindowInfos.isEmpty && cgWindow == nil && !isOnAnyScreen(axWindow.frame) {
+            if requiresCGMatch && !cgWindowInfos.isEmpty && cgWindow == nil {
                 return nil
             }
+            let windowNumber = cgWindow?.windowNumber ?? axWindow.windowNumber
 
             return AppCandidate(
                 app: app,
                 axApp: axApp,
                 axWindow: axWindow.element,
-                windowTitle: axWindow.title ?? cgWindow?.title,
-                windowNumber: cgWindow?.windowNumber,
+                windowTitle: resolvedTitle(
+                    axWindow.title ?? cgWindow?.title,
+                    app: app,
+                    windowNumber: windowNumber,
+                    frame: axWindow.frame ?? cgWindow?.frame
+                ),
+                windowNumber: windowNumber,
                 windowIndex: index,
                 isMinimized: axWindow.isMinimized
             )
         }
     }
 
-    private func cgWindowInfosByPID() -> [pid_t: [CGWindowInfo]] {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    private func cgWindowInfosByPID(userWindowNumbers: Set<CGWindowID>) -> [pid_t: [CGWindowInfo]] {
+        let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
         guard let rawWindowInfos = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return [:]
         }
 
         return rawWindowInfos
             .compactMap(CGWindowInfo.init(rawValue:))
-            .filter { $0.layer == 0 && $0.width >= minimumWindowSize && $0.height >= minimumWindowSize }
+            .filter { isUsableCGWindow($0, userWindowNumbers: userWindowNumbers) }
             .reduce(into: [pid_t: [CGWindowInfo]]()) { result, windowInfo in
                 result[windowInfo.ownerPID, default: []].append(windowInfo)
             }
     }
 
-    private func axWindowInfos(for axApp: AXUIElement, app: NSRunningApplication) -> [AXWindowInfo] {
-        guard let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else {
-            return []
+    private func titledWindowInfos(_ windowInfos: [CGWindowInfo], for app: NSRunningApplication) -> [CGWindowInfo] {
+        guard app.bundleIdentifier == finderBundleIdentifier else {
+            return windowInfos
         }
 
-        return windows.map { window in
+        var finderWindows = FinderWindowTitleProvider().windows()
+
+        return windowInfos.map { windowInfo in
+            guard windowInfo.title == nil,
+                  let title = takeBestMatchingFinderTitle(for: windowInfo, from: &finderWindows) else {
+                return windowInfo
+            }
+
+            return windowInfo.replacingTitle(title)
+        }
+    }
+
+    private func takeBestMatchingFinderTitle(
+        for windowInfo: CGWindowInfo,
+        from finderWindows: inout [FinderWindowTitleProvider.Window]
+    ) -> String? {
+        guard !finderWindows.isEmpty else {
+            return nil
+        }
+
+        let scores = finderWindows.indices.map { index in
+            (index: index, score: frameMatchScore(windowInfo.frame, finderWindows[index].frame))
+        }
+
+        guard let bestMatch = scores.max(by: { $0.score < $1.score }),
+              bestMatch.score >= 100 else {
+            return nil
+        }
+
+        return finderWindows.remove(at: bestMatch.index).title
+    }
+
+    private func frameMatchScore(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
+        let intersection = lhs.intersection(rhs)
+        var score: CGFloat = 0
+
+        if !intersection.isNull && !intersection.isEmpty {
+            let intersectionArea = intersection.width * intersection.height
+            let smallerArea = min(lhs.width * lhs.height, rhs.width * rhs.height)
+            if smallerArea > 0 {
+                score += 500 * (intersectionArea / smallerArea)
+            }
+        }
+
+        let sizeDelta = abs(lhs.width - rhs.width) + abs(lhs.height - rhs.height)
+        let centerDelta = hypot(lhs.midX - rhs.midX, lhs.midY - rhs.midY)
+        score -= min(sizeDelta, 1_000)
+        score -= min(centerDelta / 4, 1_000)
+
+        return score
+    }
+
+    private func resolvedTitle(
+        _ rawTitle: String?,
+        app: NSRunningApplication,
+        windowNumber: CGWindowID?,
+        frame: CGRect?
+    ) -> String? {
+        let appName = app.localizedName ?? "Application"
+        let title = meaningfulWindowTitle(
+            rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            appName: appName
+        )
+        let frameSignature = frame.map { titleCacheKey(app: app, frame: $0) }
+
+        if let title {
+            if let windowNumber {
+                titleCacheByWindowNumber[windowNumber] = title
+            }
+
+            if let frameSignature {
+                titleCacheByFrameSignature[frameSignature] = title
+            }
+
+            return title
+        }
+
+        if let windowNumber,
+           let cachedTitle = titleCacheByWindowNumber[windowNumber] {
+            return cachedTitle
+        }
+
+        if let frameSignature,
+           let cachedTitle = titleCacheByFrameSignature[frameSignature] {
+            return cachedTitle
+        }
+
+        return nil
+    }
+
+    private func titleCacheKey(app: NSRunningApplication, frame: CGRect) -> String {
+        let appID = app.bundleIdentifier ?? String(app.processIdentifier)
+
+        return [
+            appID,
+            String(Int((frame.origin.x / 8).rounded())),
+            String(Int((frame.origin.y / 8).rounded())),
+            String(Int((frame.width / 8).rounded())),
+            String(Int((frame.height / 8).rounded()))
+        ].joined(separator: "|")
+    }
+
+    private func axWindowInfos(for axApp: AXUIElement, app: NSRunningApplication) -> [AXWindowInfo] {
+        let windows = axWindowElements(for: axApp, app: app)
+        let windowInfos = windows.map { window in
             AXWindowInfo(
                 element: window,
+                windowNumber: windowNumber(for: window),
                 title: bestTitle(for: window, app: app),
+                subrole: stringAttribute(window, kAXSubroleAttribute),
                 frame: frameAttribute(for: window),
                 isMinimized: boolAttribute(window, kAXMinimizedAttribute)
             )
         }
+
+        return deduplicated(windowInfos)
+    }
+
+    private func axWindowElements(for axApp: AXUIElement, app: NSRunningApplication) -> [AXUIElement] {
+        var windows = (attribute(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+
+        if app.bundleIdentifier == finderBundleIdentifier {
+            windows.append(contentsOf: bruteForceAXWindows(for: app.processIdentifier))
+        }
+
+        return deduplicatedAXElements(windows)
+    }
+
+    private func bruteForceAXWindows(for pid: pid_t) -> [AXUIElement] {
+        typealias AXUIElementID = UInt64
+
+        var remoteToken = Data(count: 20)
+        remoteToken.replaceSubrange(0..<4, with: withUnsafeBytes(of: pid) { Data($0) })
+        remoteToken.replaceSubrange(4..<8, with: withUnsafeBytes(of: Int32(0)) { Data($0) })
+        remoteToken.replaceSubrange(8..<12, with: withUnsafeBytes(of: Int32(0x636f636f)) { Data($0) })
+
+        var windows: [AXUIElement] = []
+        let startedAt = CFAbsoluteTimeGetCurrent()
+
+        for elementID: AXUIElementID in 0..<10_000 {
+            remoteToken.replaceSubrange(12..<20, with: withUnsafeBytes(of: elementID) { Data($0) })
+
+            guard let window = MTAXUIElementCreateWithRemoteToken(remoteToken as CFData)?.takeRetainedValue(),
+                  let subrole = stringAttribute(window, kAXSubroleAttribute),
+                  ["AXStandardWindow", "AXDialog"].contains(subrole) else {
+                if CFAbsoluteTimeGetCurrent() - startedAt > 0.20 {
+                    break
+                }
+                continue
+            }
+
+            windows.append(window)
+
+            if CFAbsoluteTimeGetCurrent() - startedAt > 0.20 {
+                break
+            }
+        }
+
+        return windows
+    }
+
+    private func deduplicatedAXElements(_ windows: [AXUIElement]) -> [AXUIElement] {
+        var seenWindowNumbers = Set<CGWindowID>()
+        var seenElements: [AXUIElement] = []
+
+        return windows.filter { window in
+            if let windowNumber = windowNumber(for: window), windowNumber != 0 {
+                guard !seenWindowNumbers.contains(windowNumber) else {
+                    return false
+                }
+
+                seenWindowNumbers.insert(windowNumber)
+                return true
+            }
+
+            guard !seenElements.contains(where: { CFEqual($0, window) }) else {
+                return false
+            }
+
+            seenElements.append(window)
+            return true
+        }
+    }
+
+    private func windowNumber(for window: AXUIElement) -> CGWindowID? {
+        var windowNumber = CGWindowID(0)
+        guard MTAXUIElementGetWindow(window, &windowNumber) == .success,
+              windowNumber != 0 else {
+            return nil
+        }
+
+        return windowNumber
     }
 
     private func takeBestMatchingAXWindow(for windowInfo: CGWindowInfo, from windows: inout [AXWindowInfo]) -> AXWindowInfo? {
@@ -207,16 +467,20 @@ final class AppRepository {
             return nil
         }
 
-        let bestIndex = windows.indices.max { lhs, rhs in
-            matchScore(candidate: windows[lhs], cgWindowInfo: windowInfo) <
-                matchScore(candidate: windows[rhs], cgWindowInfo: windowInfo)
+        if let exactIndex = windows.firstIndex(where: { $0.windowNumber == windowInfo.windowNumber }) {
+            return windows.remove(at: exactIndex)
         }
 
-        guard let bestIndex else {
+        let scores = windows.indices.map { index in
+            (index: index, score: matchScore(candidate: windows[index], cgWindowInfo: windowInfo))
+        }
+
+        guard let bestMatch = scores.max(by: { $0.score < $1.score }),
+              bestMatch.score >= 100 else {
             return nil
         }
 
-        return windows.remove(at: bestIndex)
+        return windows.remove(at: bestMatch.index)
     }
 
     private func takeBestMatchingCGWindow(for axWindow: AXWindowInfo, from windows: inout [CGWindowInfo]) -> CGWindowInfo? {
@@ -224,20 +488,29 @@ final class AppRepository {
             return nil
         }
 
-        let bestIndex = windows.indices.max { lhs, rhs in
-            matchScore(candidate: axWindow, cgWindowInfo: windows[lhs]) <
-                matchScore(candidate: axWindow, cgWindowInfo: windows[rhs])
+        if let windowNumber = axWindow.windowNumber,
+           let exactIndex = windows.firstIndex(where: { $0.windowNumber == windowNumber }) {
+            return windows.remove(at: exactIndex)
         }
 
-        guard let bestIndex else {
+        let scores = windows.indices.map { index in
+            (index: index, score: matchScore(candidate: axWindow, cgWindowInfo: windows[index]))
+        }
+
+        guard let bestMatch = scores.max(by: { $0.score < $1.score }),
+              bestMatch.score >= 100 else {
             return nil
         }
 
-        return windows.remove(at: bestIndex)
+        return windows.remove(at: bestMatch.index)
     }
 
     private func matchScore(candidate: AXWindowInfo, cgWindowInfo: CGWindowInfo) -> CGFloat {
         var score: CGFloat = 0
+
+        if candidate.windowNumber == cgWindowInfo.windowNumber {
+            score += 2_000
+        }
 
         if let axTitle = candidate.title, let cgTitle = cgWindowInfo.title, axTitle == cgTitle {
             score += 1_000
@@ -288,6 +561,11 @@ final class AppRepository {
             return false
         }
 
+        if let subrole = window.subrole,
+           !["AXStandardWindow", "AXDialog"].contains(subrole) {
+            return false
+        }
+
         guard let frame = window.frame else {
             return true
         }
@@ -295,14 +573,68 @@ final class AppRepository {
         return frame.width >= minimumWindowSize && frame.height >= minimumWindowSize
     }
 
-    private func isOnAnyScreen(_ frame: CGRect?) -> Bool {
-        guard let frame else {
+    private func isUsableCGWindow(_ window: CGWindowInfo, userWindowNumbers: Set<CGWindowID>) -> Bool {
+        guard window.layer == 0,
+              window.width >= minimumWindowSize,
+              window.height >= minimumWindowSize else {
+            return false
+        }
+
+        if !userWindowNumbers.isEmpty {
+            return userWindowNumbers.contains(window.windowNumber)
+        }
+
+        if window.title != nil || window.isOnscreen {
             return true
         }
 
-        return NSScreen.screens.contains { screen in
-            screen.frame.intersects(frame)
+        if window.height <= 120 {
+            return false
         }
+
+        if Int(window.width) == 500,
+           Int(window.height) == 500,
+           Int(window.frame.origin.x) == 0 {
+            return false
+        }
+
+        return window.area >= 300_000
+    }
+
+    private func deduplicated(_ windows: [AXWindowInfo]) -> [AXWindowInfo] {
+        var seenKeys = Set<String>()
+
+        return windows.filter { window in
+            let key = duplicateKey(for: window)
+            guard !seenKeys.contains(key) else {
+                return false
+            }
+
+            seenKeys.insert(key)
+            return true
+        }
+    }
+
+    private func duplicateKey(for window: AXWindowInfo) -> String {
+        if let windowNumber = window.windowNumber {
+            return "window-\(windowNumber)"
+        }
+
+        guard let frame = window.frame else {
+            return [
+                window.subrole ?? "",
+                window.title ?? ""
+            ].joined(separator: "|")
+        }
+
+        return [
+            window.subrole ?? "",
+            window.title ?? "",
+            String(Int((frame.origin.x / 8).rounded())),
+            String(Int((frame.origin.y / 8).rounded())),
+            String(Int((frame.width / 8).rounded())),
+            String(Int((frame.height / 8).rounded()))
+        ].joined(separator: "|")
     }
 
     private func bestTitle(for window: AXUIElement, app: NSRunningApplication) -> String? {
@@ -310,7 +642,7 @@ final class AppRepository {
         let axTitle = meaningfulWindowTitle(stringAttribute(window, kAXTitleAttribute), appName: appName)
         let documentTitle = titleFromDocumentAttribute(window)
 
-        if app.bundleIdentifier == "com.apple.finder", let documentTitle {
+        if app.bundleIdentifier == finderBundleIdentifier, let documentTitle {
             return documentTitle
         }
 
@@ -396,6 +728,7 @@ private struct CGWindowInfo {
     let windowNumber: CGWindowID
     let ownerPID: pid_t
     let title: String?
+    let isOnscreen: Bool
     let layer: Int
     let frame: CGRect
 
@@ -405,6 +738,10 @@ private struct CGWindowInfo {
 
     var height: CGFloat {
         frame.height
+    }
+
+    var area: CGFloat {
+        width * height
     }
 
     init?(rawValue: [String: Any]) {
@@ -421,6 +758,7 @@ private struct CGWindowInfo {
         self.windowNumber = windowNumber
         self.ownerPID = ownerPID
         self.title = (rawValue["kCGWindowName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.isOnscreen = Self.bool(rawValue["kCGWindowIsOnscreen"])
         self.layer = layer
         self.frame = CGRect(
             x: Self.cgFloat(bounds["X"]) ?? 0,
@@ -428,6 +766,33 @@ private struct CGWindowInfo {
             width: Self.cgFloat(bounds["Width"]) ?? 0,
             height: Self.cgFloat(bounds["Height"]) ?? 0
         )
+    }
+
+    func replacingTitle(_ title: String) -> CGWindowInfo {
+        CGWindowInfo(
+            windowNumber: windowNumber,
+            ownerPID: ownerPID,
+            title: title,
+            isOnscreen: isOnscreen,
+            layer: layer,
+            frame: frame
+        )
+    }
+
+    private init(
+        windowNumber: CGWindowID,
+        ownerPID: pid_t,
+        title: String?,
+        isOnscreen: Bool,
+        layer: Int,
+        frame: CGRect
+    ) {
+        self.windowNumber = windowNumber
+        self.ownerPID = ownerPID
+        self.title = title
+        self.isOnscreen = isOnscreen
+        self.layer = layer
+        self.frame = frame
     }
 
     private static func uint32(_ value: Any) -> UInt32? {
@@ -466,6 +831,18 @@ private struct CGWindowInfo {
         return nil
     }
 
+    private static func bool(_ value: Any?) -> Bool {
+        if let value = value as? Bool {
+            return value
+        }
+
+        if let value = value as? NSNumber {
+            return value.boolValue
+        }
+
+        return false
+    }
+
     private static func cgFloat(_ value: Any?) -> CGFloat? {
         if let value = value as? CGFloat {
             return value
@@ -481,7 +858,9 @@ private struct CGWindowInfo {
 
 private struct AXWindowInfo {
     let element: AXUIElement
+    let windowNumber: CGWindowID?
     let title: String?
+    let subrole: String?
     let frame: CGRect?
     let isMinimized: Bool
 }
